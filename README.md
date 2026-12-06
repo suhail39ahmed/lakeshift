@@ -71,17 +71,41 @@ I designed LakeShift around a simple idea: **the legacy Oracle database is the a
 
 **Engineering details**
 
-- **Stack:** Python, NVIDIA Nemotron models on Nebius Token Factory (OpenAI-compatible), Oracle in Docker, Snowflake, Tavily, Streamlit (`app.py`).
-- **Code layout:** `lakeshift/planner.py`, `translator.py`, `verifier.py`, `researcher.py`, `fixer.py`, `oracle_ref.py`, `warehouse.py`, `privacy.py`, `bench.py`.
+- **Stack:** Python, pluggable chat providers (Nebius Token Factory + NVIDIA Nemotron by default; also Azure OpenAI, Anthropic, Gemini, any OpenAI-compatible endpoint), Oracle in Docker, Snowflake, Tavily, Streamlit (`app.py`).
+- **Code layout:** `lakeshift/planner.py`, `translator.py`, `verifier.py`, `researcher.py`, `fixer.py`, `oracle_ref.py`, `warehouse.py`, `privacy.py`, `bench.py`, `llm.py`, `llm_config.py`.
 - **Reliability:** 150 s cap per model call, up to 3 tries each.
 - **Deploy:** hosted Streamlit demo with a judge access code and daily run cap; local private mode via `docker-compose.yml` bound to `127.0.0.1`.
-- **Not yet:** automated unit tests and CI; the row-by-row verifier is the main safety net.
+- **Tests:** `python -m unittest discover -s tests` covers provider selection and config parsing offline.
 
 **What I'd do next**
 
 - The production job queue and on-prem worker described in [Production design](#production-design-bring-the-code-to-the-data).
 - Unit tests for the privacy masker and verifier, run in CI.
 - A larger benchmark of real-world PL/SQL patterns.
+
+## Model providers
+
+LakeShift talks to models through three roles: **nano** (first translations), **super**
+(second repair), **ultra** (planner and hardest repairs). Set `LLM_PROVIDER` in `.env` or
+Streamlit secrets. Nebius stays the default, so existing demos keep working with only
+`NEBIUS_API_KEY`.
+
+| `LLM_PROVIDER` | What it talks to | Required keys |
+|---|---|---|
+| `nebius` (default) | Nebius Token Factory | `NEBIUS_API_KEY` |
+| `azure_openai` | Azure OpenAI deployments | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_DEPLOYMENT_NANO` / `_SUPER` / `_ULTRA` |
+| `anthropic` | Anthropic Claude API | `ANTHROPIC_API_KEY` |
+| `gemini` | Google Gemini (OpenAI-compatible URL) | `GEMINI_API_KEY` |
+| `openai_compatible` | OpenAI, vLLM, Ollama, OpenRouter, … | `OPENAI_COMPAT_BASE_URL`, `OPENAI_COMPAT_API_KEY` (or `OPENAI_API_KEY`) |
+
+Optional role overrides that work for every provider: `LLM_MODEL_NANO`, `LLM_MODEL_SUPER`,
+`LLM_MODEL_ULTRA`. Provider-specific model env vars (`NEBIUS_NANO_MODEL`,
+`ANTHROPIC_MODEL_SUPER`, `GEMINI_MODEL_NANO`, …) also work. See `.env.example` and
+`.streamlit/secrets.toml.example` for a full list.
+
+Provider-specific extras degrade cleanly: reasoning effort and JSON structured output are
+sent when supported and dropped after a 400/422; cost tables only show models with known
+prices (Nebius Nemotron rates today).
 
 ## Results (latest run)
 
