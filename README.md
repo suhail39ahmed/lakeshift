@@ -209,9 +209,13 @@ rows leave the site. Options considered:
 
 ### Cloud demo database
 
-For judging, a throwaway Oracle with synthetic data runs on a Google Cloud VM (`e2-medium`, `asia-south1`)
-(setup: [`docs/cloud-oracle-setup.md`](docs/cloud-oracle-setup.md)). Configure it with these
-variables in `.env` or Streamlit secrets; all have local defaults, so local use is unchanged.
+For judging, a throwaway Oracle with synthetic data runs on a Google Cloud VM (`e2-medium`, `asia-south1`).
+Stand it up with Terraform and the **Deploy Oracle demo** GitHub Action (one-time GCP + GitHub setup,
+then apply/destroy from the Actions tab). Details: [`docs/cloud-oracle-setup.md`](docs/cloud-oracle-setup.md)
+and [`infra/terraform/README.md`](infra/terraform/README.md).
+
+Configure the hosted app with these variables in Streamlit secrets (or `.env` locally); all have local
+defaults, so local use is unchanged.
 
 | Variable | Default | Purpose |
 |---|---|---|

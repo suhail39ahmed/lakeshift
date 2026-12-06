@@ -1,0 +1,59 @@
+#!/bin/bash
+# Installs Docker, pulls Oracle passwords from Secret Manager, and starts the demo container.
+set -euo pipefail
+exec > >(tee -a /var/log/lakeshift-oracle-startup.log) 2>&1
+
+PROJECT_ID="${project_id}"
+ADMIN_SECRET="${admin_secret_id}"
+DEMO_SECRET="${demo_secret_id}"
+DEMO_USER="${demo_user}"
+ORACLE_IMAGE="${oracle_image}"
+
+echo "==> $(date -Is) LakeShift Oracle startup beginning"
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y docker.io curl python3 ca-certificates
+systemctl enable --now docker
+
+get_secret() {
+  local secret_id="$1"
+  local token
+  token="$(curl -sf -H "Metadata-Flavor: Google" \
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token" \
+    | python3 -c 'import sys, json; print(json.load(sys.stdin)["access_token"])')"
+  curl -sf -H "Authorization: Bearer $${token}" \
+    "https://secretmanager.googleapis.com/v1/projects/$${PROJECT_ID}/secrets/$${secret_id}/versions/latest:access" \
+    | python3 -c 'import sys, json, base64; print(base64.b64decode(json.load(sys.stdin)["payload"]["data"]).decode())'
+}
+
+echo "==> Fetching secrets from Secret Manager"
+ORACLE_PASSWORD="$(get_secret "$${ADMIN_SECRET}")"
+APP_USER_PASSWORD="$(get_secret "$${DEMO_SECRET}")"
+
+if docker ps -a --format '{{.Names}}' | grep -qx oracle; then
+  echo "==> Container 'oracle' already exists; ensuring it is running"
+  docker start oracle || true
+else
+  echo "==> Starting Oracle Free container ($${ORACLE_IMAGE})"
+  docker run -d \
+    --name oracle \
+    --restart unless-stopped \
+    -p 1521:1521 \
+    -e ORACLE_PASSWORD="$${ORACLE_PASSWORD}" \
+    -e APP_USER="$${DEMO_USER}" \
+    -e APP_USER_PASSWORD="$${APP_USER_PASSWORD}" \
+    "$${ORACLE_IMAGE}"
+fi
+
+echo "==> Waiting for DATABASE IS READY TO USE"
+for i in $(seq 1 90); do
+  if docker logs oracle 2>&1 | grep -q "DATABASE IS READY TO USE"; then
+    echo "==> Oracle is ready"
+    exit 0
+  fi
+  sleep 10
+done
+
+echo "==> Timed out waiting for Oracle readiness; check: sudo docker logs oracle" >&2
+exit 1

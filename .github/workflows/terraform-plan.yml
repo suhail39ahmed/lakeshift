@@ -1,0 +1,129 @@
+name: Terraform plan
+
+on:
+  pull_request:
+    paths:
+      - "infra/terraform/**"
+      - ".github/workflows/terraform-plan.yml"
+      - ".github/workflows/terraform-deploy.yml"
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+concurrency:
+  group: terraform-plan-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: fmt / validate / plan
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Terraform fmt
+        run: terraform fmt -check -recursive
+
+      - name: Terraform init (no backend)
+        run: terraform init -backend=false
+
+      - name: Terraform validate
+        run: terraform validate -no-color
+
+      - name: Authenticate to Google Cloud (Workload Identity)
+        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' }}
+        id: auth_wif
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to Google Cloud (SA key fallback)
+        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER == '' }}
+        id: auth_key
+        continue-on-error: true
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Terraform init (remote state)
+        id: remote_init
+        if: ${{ (steps.auth_wif.outcome == 'success' || steps.auth_key.outcome == 'success') && vars.TF_STATE_BUCKET != '' }}
+        run: |
+          terraform init -reconfigure \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      - name: Terraform plan
+        id: plan
+        if: ${{ steps.remote_init.outcome == 'success' }}
+        env:
+          TF_VAR_oracle_admin_password: ${{ secrets.ORACLE_ADMIN_PASSWORD }}
+          TF_VAR_oracle_demo_password: ${{ secrets.ORACLE_DEMO_PASSWORD }}
+          TF_VAR_allowed_source_ranges: ${{ vars.ALLOWED_SOURCE_RANGES || '["0.0.0.0/0"]' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TF_VAR_oracle_admin_password}" ] || [ -z "${TF_VAR_oracle_demo_password}" ]; then
+            echo "Skipping remote plan: set ORACLE_ADMIN_PASSWORD and ORACLE_DEMO_PASSWORD secrets first."
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          terraform plan -no-color -input=false -out=tfplan \
+            -var="project_id=${{ vars.GCP_PROJECT_ID }}"
+          terraform show -no-color tfplan > plan.txt
+          echo "skipped=false" >> "$GITHUB_OUTPUT"
+
+      - name: Skip remote plan notice
+        if: ${{ steps.remote_init.outcome != 'success' || steps.plan.outputs.skipped == 'true' }}
+        run: |
+          echo "fmt and validate passed."
+          echo "Remote plan runs once GCP auth, TF_STATE_BUCKET, and the Oracle password secrets are set."
+
+      - name: Comment plan on PR
+        if: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.skipped != 'true' }}
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const plan = fs.readFileSync('infra/terraform/plan.txt', 'utf8');
+            const body = [
+              '### Terraform plan',
+              '',
+              '```',
+              plan.length > 60000 ? plan.slice(0, 60000) + '\n...truncated...' : plan,
+              '```',
+            ].join('\n');
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const marker = '### Terraform plan';
+            const existing = comments.find((c) => c.user.type === 'Bot' && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
