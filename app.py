@@ -2,19 +2,19 @@
 import datetime, json, os, pathlib, shutil, socket, subprocess, sys, tempfile
 import streamlit as st
 
+from lakeshift.llm_config import (
+    CACHED_IN_PER_1M as CACHED_IN,
+    PRICE_PER_1M as PRICE,
+)
+
 M = pathlib.Path("migrated")
-PRICE = {  # USD per 1M tokens (input, output), Nebius Token Factory
-    "NVIDIA-Nemotron-3-Nano-30B-A3B": (0.06, 0.24),
-    "nemotron-3-super-120b-a12b": (0.30, 0.90),
-    "Nemotron-3-Ultra-550b-a55b": (1.00, 3.00),
+
+# Display labels for known Nebius model short names (others fall back to the id).
+LABEL = {
+    "NVIDIA-Nemotron-3-Nano-30B-A3B": "Nano",
+    "nemotron-3-super-120b-a12b": "Super",
+    "Nemotron-3-Ultra-550b-a55b": "Ultra",
 }
-CACHED_IN = {  # USD per 1M cached input tokens; Nano has no cached price (billed as regular)
-    "NVIDIA-Nemotron-3-Nano-30B-A3B": 0.06,
-    "nemotron-3-super-120b-a12b": 0.06,
-    "Nemotron-3-Ultra-550b-a55b": 0.12,
-}
-LABEL = {"NVIDIA-Nemotron-3-Nano-30B-A3B": "Nano", "nemotron-3-super-120b-a12b": "Super",
-         "Nemotron-3-Ultra-550b-a55b": "Ultra"}
 
 # Hosted deployments keep settings in st.secrets; expose them as env vars for the pipeline.
 try:
@@ -127,13 +127,26 @@ div.st-key-section [role="radiogroup"] > label:has(input:checked) p { color:#373
 """
 st.markdown(STYLE, unsafe_allow_html=True)
 CREDIT = "Built for the Nebius x NVIDIA Hackathon 2026"
+try:
+    from lakeshift.llm import active_provider_label, get_config
+    _prov = get_config().provider
+    _prov_badge = active_provider_label()
+except Exception:
+    _prov, _prov_badge = "nebius", "nebius (default)"
+_hero_models = (
+    "Nemotron Nano · Super · Ultra" if _prov == "nebius" else f"Models via {_prov}"
+)
+_hero_host = (
+    "Nebius Token Factory" if _prov == "nebius" else f"Provider: {_prov}"
+)
 st.markdown(
     '<div class="ls-hero"><span class="ls-ribbon">\U0001f3c6 ' + CREDIT + '</span>'
     '<h1>\U0001f30a Lake<span class="ls-g">Shift</span></h1>'
-    '<p class="ls-tag">Legacy Oracle PL/SQL to Snowflake SQL, translated by NVIDIA Nemotron on Nebius '
-    'Token Factory and proven row by row against the original database.</p>'
+    '<p class="ls-tag">Legacy Oracle PL/SQL to Snowflake SQL, translated by a configurable model '
+    'ladder and proven row by row against the original database.</p>'
     '<p class="ls-who">Participant: Suhail Ahmed</p>'
-    '<div class="ls-badges"><span>Nemotron Nano \u00b7 Super \u00b7 Ultra</span><span>Nebius Token Factory</span>'
+    f'<div class="ls-badges"><span>{_hero_models}</span><span>{_hero_host}</span>'
+    f'<span>{_prov_badge}</span>'
     '<span>Row-by-row proof</span><span>Zero raw values to the model</span></div></div>',
     unsafe_allow_html=True)
 
@@ -602,20 +615,30 @@ if section == SECTIONS[2]:
         st.subheader("Cost of this run")
         toks = usage["tokens"]
         cost_rows, total, total_ultra = [], 0.0, 0.0
-        for mid, (pin, pout) in PRICE.items():
-            t = toks.get(mid, 0)
+        ultra_price = PRICE.get("Nemotron-3-Ultra-550b-a55b")
+        for mid, t in toks.items():
+            priced = PRICE.get(mid) or PRICE.get(mid.split("/")[-1])
+            if not priced:
+                continue
+            pin, pout = priced
             c = t / 1e6 * pout
-            total += c; total_ultra += t / 1e6 * PRICE["Nemotron-3-Ultra-550b-a55b"][1]
-            cost_rows.append({"model": f"Nemotron 3 {LABEL[mid]}", "id": f"nvidia/{mid}",
+            total += c
+            if ultra_price:
+                total_ultra += t / 1e6 * ultra_price[1]
+            cost_rows.append({"model": LABEL.get(mid, mid), "id": mid,
                               "price in / out per 1M": f"${pin:.2f} / ${pout:.2f}",
                               "tokens this run": f"{t:,}", "worst-case cost": f"${c:.4f}"})
-        st.dataframe(cost_rows, width="stretch", hide_index=True)
-        k1, k2, k3 = st.columns(3)
-        k1.metric("Full run, worst case", f"${total:.3f}")
-        k2.metric("Same tokens all on Ultra", f"${total_ultra:.3f}")
-        k3.metric("Ladder saving", f"{total_ultra / total:.1f}x cheaper" if total else "n/a")
-        st.caption("Worst-case estimate: every token priced at the output rate. Prices are Nebius "
-                   "Token Factory per 1M tokens.")
+        if cost_rows:
+            st.dataframe(cost_rows, width="stretch", hide_index=True)
+            k1, k2, k3 = st.columns(3)
+            k1.metric("Full run, worst case", f"${total:.3f}")
+            k2.metric("Same tokens all on Ultra", f"${total_ultra:.3f}" if ultra_price else "n/a")
+            k3.metric("Ladder saving", f"{total_ultra / total:.1f}x cheaper" if total and ultra_price else "n/a")
+            st.caption("Worst-case estimate: every token priced at the output rate. Only models with "
+                       "known list prices are shown (Nebius Nemotron rates today).")
+        else:
+            st.info("No known list prices for the active provider's models, so cost rows are hidden. "
+                    f"Token counts are still in usage.json. Active: {_prov_badge}.")
         st.subheader("Nebius features LakeShift uses")
         det = usage.get("details") or {}
         if det:
@@ -623,12 +646,18 @@ if section == SECTIONS[2]:
             prompt_t = sum(d.get("prompt", 0) for d in det.values())
             compl = sum(d.get("completion", 0) for d in det.values())
             reas = sum(d.get("reasoning", 0) for d in det.values())
-            saved = sum(d.get("cached", 0) / 1e6 * (PRICE[m][0] - CACHED_IN.get(m, PRICE[m][0]))
-                        for m, d in det.items() if m in PRICE)
+            def _cache_saving(m, d):
+                priced = PRICE.get(m) or PRICE.get(m.split("/")[-1])
+                if not priced:
+                    return 0.0
+                cached_rate = CACHED_IN.get(m, CACHED_IN.get(m.split("/")[-1], priced[0]))
+                return d.get("cached", 0) / 1e6 * (priced[0] - cached_rate)
+
+            saved = sum(_cache_saving(m, d) for m, d in det.items())
             f1, f2, f3 = st.columns(3)
             f1.metric("Input tokens served from cache", f"{cached:,}",
                       f"{cached / prompt_t:.0%} of input" if prompt_t else None, delta_color="off")
-            f2.metric("Saved by prompt caching", f"${saved:.4f}")
+            f2.metric("Saved by prompt caching", f"${saved:.4f}" if saved else "n/a")
             f3.metric("Output spent on reasoning", f"{reas / compl:.0%}" if compl else "n/a",
                       f"{reas:,} of {compl:,} tokens", delta_color="off")
             st.dataframe([{"model": LABEL.get(m, m), "calls": d.get("calls", 0),
@@ -636,8 +665,8 @@ if section == SECTIONS[2]:
                            "output": f"{d.get('completion', 0):,}",
                            "reasoning": f"{d.get('reasoning', 0):,}"} for m, d in det.items()],
                          width="stretch", hide_index=True)
-            st.caption("Nano has no separate cached price, so its cached tokens save nothing. "
-                       "Nano does not report reasoning tokens; its share counts Super and Ultra only.")
+            st.caption("Cached and reasoning token fields appear when the provider reports them. "
+                       "Cost savings use known list prices only.")
         else:
             st.info("Cache and reasoning numbers: measured on next run.")
         st.markdown("""
@@ -666,7 +695,11 @@ if section == SECTIONS[2]:
         _objs = st.slider("Objects to migrate", 1, 2000, 200, key="calc_objs")
         _runs = st.slider("Full verification runs per month", 1, 60, 4, key="calc_runs")
         _tok_obj = sum(usage["tokens"].values()) / max(len(report), 1)
-        _cost_obj = sum(t / 1e6 * PRICE[m][1] for m, t in usage["tokens"].items() if m in PRICE) / max(len(report), 1)
+        _cost_obj = sum(
+            t / 1e6 * (PRICE.get(m) or PRICE.get(m.split("/")[-1]) or (0, 0))[1]
+            for m, t in usage["tokens"].items()
+            if PRICE.get(m) or PRICE.get(m.split("/")[-1])
+        ) / max(len(report), 1)
         _srv = _cost_obj * _objs * _runs
         _gpu_h = _tok_obj * _objs * _runs / 307 / 3600
         _ded = max(_gpu_h, 1) * 4.50
@@ -679,9 +712,8 @@ if section == SECTIONS[2]:
         st.caption(f"Based on this run's measured tokens ({_tok_obj:,.0f} per object, worst case at output prices), "
                    "307 tokens/s measured on the dedicated H100 and \\$4.50 per GPU-hour (minimum one hour).")
     with n_tabs[1]:
-        # --- live translation: a real Nemotron call on Nebius Token Factory ---
-        st.write("Paste a small Oracle snippet. Nemotron Nano translates it to Snowflake SQL right now "
-                 "(no database needed, costs a fraction of a cent).")
+        st.write("Paste a small Oracle snippet. The active **nano** model translates it to Snowflake SQL "
+                 f"right now (provider: `{_prov}`). No database needed.")
         EXAMPLE = """SELECT customer_id,
                NVL(email, 'unknown@none') AS email,
                TRUNC(signup_date, 'MM') AS signup_month,
@@ -689,13 +721,13 @@ if section == SECTIONS[2]:
         FROM raw_customers
         WHERE ROWNUM <= 10"""
         snippet = st.text_area("Oracle SQL / PL/SQL", EXAMPLE, height=180, max_chars=4000)
-        if st.button("Translate with Nemotron"):
+        if st.button("Translate with nano model"):
             try:
-                from lakeshift.llm import chat, NANO, usage as llm_usage
+                from lakeshift.llm import chat, NANO, usage as llm_usage, active_provider_label
                 from lakeshift.fixer import clean
                 system = ("You translate Oracle SQL or PL/SQL to Snowflake SQL. Preserve Oracle semantics "
                           "exactly (in Oracle '' IS NULL). Return only the Snowflake SQL, no explanations.")
-                with st.spinner("Calling NVIDIA Nemotron Nano on Nebius Token Factory..."):
+                with st.spinner(f"Calling {NANO} via {active_provider_label()}..."):
                     before = sum(llm_usage.values())
                     out = clean(chat(NANO, system, snippet)) or "(no SQL returned, try again)"
                 st.code(out, language="sql")
