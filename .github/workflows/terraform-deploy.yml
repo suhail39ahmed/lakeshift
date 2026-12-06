@@ -1,0 +1,94 @@
+name: Deploy Oracle demo
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "apply creates or updates the demo stack; destroy removes it"
+        required: true
+        type: choice
+        options:
+          - apply
+          - destroy
+        default: apply
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: terraform-oracle-demo
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: terraform ${{ inputs.action }}
+    runs-on: ubuntu-latest
+    environment: oracle-demo
+    defaults:
+      run:
+        working-directory: infra/terraform
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+
+      - name: Authenticate to Google Cloud (Workload Identity)
+        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to Google Cloud (SA key fallback)
+        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER == '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Terraform fmt
+        run: terraform fmt -check -recursive
+
+      - name: Terraform init
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      - name: Terraform validate
+        run: terraform validate -no-color
+
+      - name: Terraform apply
+        if: ${{ inputs.action == 'apply' }}
+        env:
+          TF_VAR_oracle_admin_password: ${{ secrets.ORACLE_ADMIN_PASSWORD }}
+          TF_VAR_oracle_demo_password: ${{ secrets.ORACLE_DEMO_PASSWORD }}
+          TF_VAR_allowed_source_ranges: ${{ vars.ALLOWED_SOURCE_RANGES || '["0.0.0.0/0"]' }}
+        run: |
+          set -euo pipefail
+          terraform apply -auto-approve -input=false \
+            -var="project_id=${{ vars.GCP_PROJECT_ID }}"
+          {
+            echo "## Oracle demo applied"
+            echo ""
+            echo '```'
+            terraform output -no-color
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Terraform destroy
+        if: ${{ inputs.action == 'destroy' }}
+        env:
+          TF_VAR_oracle_admin_password: ${{ secrets.ORACLE_ADMIN_PASSWORD }}
+          TF_VAR_oracle_demo_password: ${{ secrets.ORACLE_DEMO_PASSWORD }}
+          TF_VAR_allowed_source_ranges: ${{ vars.ALLOWED_SOURCE_RANGES || '["0.0.0.0/0"]' }}
+        run: |
+          set -euo pipefail
+          terraform destroy -auto-approve -input=false \
+            -var="project_id=${{ vars.GCP_PROJECT_ID }}"
+          echo "## Oracle demo destroyed" >> "$GITHUB_STEP_SUMMARY"
